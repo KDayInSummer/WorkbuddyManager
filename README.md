@@ -1,0 +1,2 @@
+# WorkbuddyManager
+Workbuddy管理器，用于管理多个WorkBuddy账号
