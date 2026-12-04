@@ -1,0 +1,21 @@
+{
+  "mock": false,
+  "defaultDomain": "www.workbuddy.cn",
+  "ssoBase": "https://api.account.tencent.com",
+  "clientCode": "workbuddy",
+  "stateToken": "",
+  "endpoints": {
+    "checkinStatus": "/v2/billing/meter/checkin-activity-status",
+    "checkinStatusFallback": "/v2/billing/meter/checkin-status",
+    "checkinClaim": "/v2/billing/meter/daily-checkin",
+    "resourceSummary": "/billing/meter/get-user-resource-summary",
+    "refreshToken": "/v2/plugin/auth/token/refresh",
+    "sendSmsCode": "/v1/auth/sms/code/send",
+    "verifySmsCode": "/v1/auth/sms/code/verify"
+  },
+  "schedule": {
+    "enabled": false,
+    "time": "09:00"
+  },
+  "requestTimeoutMs": 20000
+}
