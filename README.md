@@ -21,9 +21,21 @@ npm run web      # 只用浏览器打开 http://127.0.0.1:7788
 
 数据目录：免安装版与安装版都用 `%APPDATA%\workbuddy-manager\data`；源码方式用项目内的 `data\`。
 
-## 添加账号：从本机客户端导入
+## 添加账号
 
-点击「添加账号」，默认进入「从客户端导入」页签：
+点击「添加账号」，有两种方式。
+
+### 方式一：手机号登录（推荐，可加任意多个号）
+
+1. 在「手机号登录」页签点「打开官方登录页」；
+2. 客户端内会弹出一个官方登录窗口，输入手机号 + 短信验证码完成登录；
+3. 登录完成后窗口关掉即可，账号会自动出现在列表里并同步积分。
+
+原理是官方客户端自己的授权流程：`POST /v2/plugin/auth/state` 申请一次登录会话 → 打开返回的 `authUrl` →
+`GET /v2/plugin/auth/token?state=...` 轮询取令牌（未完成返回 `code=11217`）。每个账号各走一次授权，
+彼此独立，所以同一个客户端不用来回切号。同样的手机号重复登录只会更新令牌，不会产生重复账号。
+
+### 方式二：从本机客户端导入
 
 1. 先在 WorkBuddy 桌面客户端登录该账号（支持登录多个账号后依次导入）；
 2. 回到本页点「重新扫描」，列表会显示本机已登录的账号（昵称 / 脱敏手机号 / 有效期）；
@@ -36,21 +48,19 @@ npm run web      # 只用浏览器打开 http://127.0.0.1:7788
 ```
 
 只做本机只读解析：不写回客户端文件、不打印令牌、不上传任何数据。导入后令牌会重新加密保存到数据目录。
-客户端新版本若把令牌写成 `$wbEncrypted` 信封（离线无法解密），页面会明确提示，此时请在客户端保持登录后重试。
-
-「手机号登录」页签保留了发码界面，但官方手机号验证码属于 OneID / Keycloak 授权流：
-发码接口需要客户端生成的 `state_token`，验证码通过后也只返回新的 `state_token`，还要继续走网页 OAuth 换票才能拿到访问令牌，
-个别号码还会要求人机验证。因此这条路径未接通，日常请用「从客户端导入」。设置里打开「演示模式」可以把整套界面跑通但不发真实请求（验证码固定 `123456`）。
+客户端新版本若把令牌写成 `$wbEncrypted` 信封（离线无法解密），页面会明确提示，此时请用方式一登录。
 
 ## 功能
 
 | 功能 | 说明 |
 | --- | --- |
+| 手机号登录 | 走官方授权页完成手机号 + 短信验证码登录，直接拿到令牌 |
 | 导入账号 | 从本机客户端登录态导入，导入后自动同步积分与签到状态 |
 | 账号列表 | 昵称、脱敏手机号、积分余额、本期已签天数、签到累计积分、今日状态 |
 | 一键签到 | 并发对所有启用账号领取当日积分，逐个返回成功 / 已领 / 失败 |
+| 一键同步 | 并发刷新所有账号的积分余额与签到状态，每个账号独立报错 |
 | 单账号操作 | 单独签到、同步、停用 / 启用、删除 |
-| 运行日志 | 登录、导入、签到结果与失败原因 |
+| 运行日志 | 记录登录、导入、同步、签到结果与失败原因，可一键清除 |
 | 定时签到 | 程序保持运行时每天到点自动签到（启动即走一轮，之后按设定时间） |
 | 令牌续期 | 接口返回 401 时自动用 refresh_token 续期一次并重试 |
 
@@ -58,14 +68,18 @@ npm run web      # 只用浏览器打开 http://127.0.0.1:7788
 
 | 用途 | 方法与路径 | 说明 |
 | --- | --- | --- |
+| 申请登录会话 | `POST /v2/plugin/auth/state?platform=workbuddy` | 返回 `data.state` 与 `data.authUrl` |
+| 轮询登录结果 | `GET /v2/plugin/auth/token?state=<state>` | `code=11217` 表示登录中；`code=0` 返回 `accessToken` / `refreshToken` / `expiresAt` / `domain` |
+| 登录账号资料 | `GET /v2/plugin/login/account?state=<state>` | Bearer 鉴权，返回 uid / nickname / phoneNumber（失败不影响登录） |
 | 签到状态 | `POST /v2/billing/meter/checkin-activity-status` | `data.today_checked_in` / `streak_days` / `total_credits` / `daily_credit` / `active` |
-| 领取签到 | `POST /v2/billing/meter/daily-checkin` | 成功 `code=0`，已领取返回非 0（按 `已签到` 幂等处理） |
+| 领取签到 | `POST /v2/billing/meter/daily-checkin` | 成功 `code=0`；已领取返回 HTTP 400 + `code=10001`「今天已签到」 |
 | 积分余额 | `POST /billing/meter/get-user-resource-summary` | 取 `data.TotalCredits` |
 | 令牌刷新 | `POST /v2/plugin/auth/token/refresh` | 请求头 `X-Refresh-Token` |
 | 签到状态兜底 | `POST /v2/billing/meter/checkin-status` | 主路径失败时回退 |
 
-请求主机取自账号登录态里的 `domain`，并加白名单（`www.workbuddy.cn` / `www.codebuddy.cn`），
+签到与余额按账号登录态里的 `domain` 请求，并加白名单（`www.workbuddy.cn` / `www.codebuddy.cn`），
 避免账号记录被篡改后把 Bearer 令牌发往陌生主机。请求头：`Authorization: Bearer <accessToken>`、`X-User-Id`、`X-Domain`。
+登录相关接口固定在 `pluginBase`（默认 `https://www.codebuddy.cn`），返回的 `authUrl` 也要过同一套域名白名单才会打开。
 
 ## 目录结构
 

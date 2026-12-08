@@ -11,10 +11,12 @@ const $ = (id) => document.getElementById(id);
 /* ------------------------------- 工具函数 ------------------------------- */
 
 async function api(path, { method = 'GET', body } = {}) {
+  const hasBody = method !== 'GET' && method !== 'HEAD';
+  const payload = hasBody ? (body ?? {}) : undefined;
   const res = await fetch(path, {
     method,
-    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body)
+    headers: hasBody ? { 'Content-Type': 'application/json' } : {},
+    body: hasBody ? JSON.stringify(payload) : undefined
   });
   let data = null;
   try {
@@ -70,15 +72,6 @@ function renderStats() {
   $('statPoints').textContent = formatPoints(state.stats.totalPoints ?? 0);
 }
 
-function renderMode() {
-  const badge = $('modeBadge');
-  const mock = state.config?.mock !== false;
-  badge.textContent = mock ? '演示模式' : '真实接口';
-  badge.classList.toggle('live', !mock);
-  $('mockHint').hidden = !mock;
-  $('ssoHint').hidden = mock;
-}
-
 function statusOf(account) {
   if (account.lastCheckinResult === 'failed') return { cls: 'fail', text: '签到失败' };
   if (account.checkedInToday) return { cls: 'ok', text: '今日已签' };
@@ -98,7 +91,7 @@ function renderAccounts() {
     card.className = `card${account.enabled === false ? ' off' : ''}`;
     card.innerHTML = `
       <div class="card-top">
-        <div class="avatar">${(account.nickname || account.phone || 'W').slice(0, 1).toUpperCase()}</div>
+        <div class="avatar">${escapeHtml((account.nickname || account.phone || 'W').slice(0, 1).toUpperCase())}</div>
         <div>
           <div class="card-name">${escapeHtml(account.nickname || '未命名账号')}</div>
           <div class="card-phone">${maskPhone(account.phone)}</div>
@@ -161,7 +154,6 @@ function renderLogs() {
 
 function renderAll() {
   renderStats();
-  renderMode();
   renderAccounts();
   renderLogs();
 }
@@ -278,12 +270,61 @@ $('btnCheckinAll').addEventListener('click', async () => {
   }
 });
 
+/* ------------------------------- 一键同步 ------------------------------- */
+
+$('btnSyncAll').addEventListener('click', async () => {
+  if (state.busy) return;
+  const targets = state.accounts.filter((item) => item.enabled !== false);
+  if (!targets.length) {
+    toast('没有可同步的账号', 'warn');
+    return;
+  }
+  state.busy = true;
+  const button = $('btnSyncAll');
+  button.disabled = true;
+  button.innerHTML = '<span class="spin">⟳</span> 同步中';
+  try {
+    const data = await api('/api/sync', { method: 'POST', body: {} });
+    state.accounts = data.accounts;
+    state.stats = data.stats;
+    state.logs = data.logs;
+    renderAll();
+    const failed = data.results.filter((item) => !item.ok).length;
+    toast(failed ? `同步完成，${failed} 个账号失败` : '全部账号已同步', failed ? 'warn' : 'success');
+  } catch (error) {
+    toast(error.message, 'error');
+  } finally {
+    state.busy = false;
+    button.disabled = false;
+    button.textContent = '一键同步';
+  }
+});
+
 $('btnRefresh').addEventListener('click', async () => {
   try {
     await loadState();
     toast('已刷新');
   } catch (error) {
     toast(error.message, 'error');
+  }
+});
+
+$('btnClearLogs').addEventListener('click', async () => {
+  if (!state.logs.length) {
+    toast('日志已是空的', 'warn');
+    return;
+  }
+  const button = $('btnClearLogs');
+  button.disabled = true;
+  try {
+    await api('/api/logs', { method: 'DELETE' });
+    state.logs = [];
+    renderLogs();
+    toast('日志已清除', 'success');
+  } catch (error) {
+    toast(error.message, 'error');
+  } finally {
+    button.disabled = false;
   }
 });
 
@@ -316,16 +357,12 @@ document.addEventListener('keydown', (event) => {
 
 /* ------------------------------- 添加账号 ------------------------------- */
 
-let smsSession = null;
-let countdownTimer = null;
-
 function switchAddTab(name) {
   document.querySelectorAll('#addTabs .tab').forEach((tab) => {
     tab.classList.toggle('active', tab.dataset.tab === name);
   });
   $('paneLocal').hidden = name !== 'local';
-  $('formAdd').hidden = name !== 'sms';
-  if (name === 'sms') setTimeout(() => $('inputPhone').focus(), 50);
+  $('paneSms').hidden = name !== 'sms';
 }
 
 $('addTabs').addEventListener('click', (event) => {
@@ -334,10 +371,7 @@ $('addTabs').addEventListener('click', (event) => {
 });
 
 function openAddModal() {
-  $('formAdd').reset();
   showError('addError', '');
-  smsSession = null;
-  renderMode();
   switchAddTab('local');
   openModal('modalAdd');
   loadLocalSessions();
@@ -409,77 +443,78 @@ async function importLocalSession(session, button) {
 $('btnRescan').addEventListener('click', loadLocalSessions);
 
 
-function startCountdown(seconds = 60) {
-  const button = $('btnSendCode');
-  button.disabled = true;
-  let left = seconds;
-  button.textContent = `${left}s 后重发`;
-  clearInterval(countdownTimer);
-  countdownTimer = setInterval(() => {
-    left -= 1;
-    if (left <= 0) {
-      clearInterval(countdownTimer);
-      button.disabled = false;
-      button.textContent = '获取验证码';
-    } else {
-      button.textContent = `${left}s 后重发`;
-    }
-  }, 1000);
+/* -------------------------- 官方登录（手机号 + 验证码） -------------------------- */
+
+let loginPollTimer = null;
+let loginStateToken = null;
+let loginDeadline = 0;
+
+function setLoginStatus(text, kind = '') {
+  const box = $('loginStatus');
+  box.textContent = text;
+  box.className = `login-status${kind ? ` ${kind}` : ''}`;
 }
 
-$('btnSendCode').addEventListener('click', async () => {
-  const phone = $('inputPhone').value.trim();
-  showError('addError', '');
-  if (!/^1[3-9]\d{9}$/.test(phone)) {
-    showError('addError', '请输入正确的 11 位手机号');
-    return;
+function stopLoginPolling() {
+  if (loginPollTimer) {
+    clearTimeout(loginPollTimer);
+    loginPollTimer = null;
   }
-  const button = $('btnSendCode');
-  button.disabled = true;
-  button.textContent = '发送中';
-  try {
-    const data = await api('/api/accounts/send-code', { method: 'POST', body: { phone } });
-    smsSession = data.sessionId ?? null;
-    toast(data.message || '验证码已发送', 'success');
-    $('inputCode').focus();
-    startCountdown(60);
-  } catch (error) {
-    showError('addError', error.message);
-    button.disabled = false;
-    button.textContent = '获取验证码';
-  }
-});
+}
 
-$('formAdd').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  showError('addError', '');
-  const phone = $('inputPhone').value.trim();
-  const code = $('inputCode').value.trim();
-  if (!/^1[3-9]\d{9}$/.test(phone)) {
-    showError('addError', '请输入正确的 11 位手机号');
+async function startOfficialLogin() {
+  if (state.config?.mock !== false) {
+    setLoginStatus('演示模式下不会发起真实登录，请先在设置里关闭演示模式', 'error');
     return;
   }
-  if (!/^\d{4,8}$/.test(code)) {
-    showError('addError', '请输入短信验证码');
-    return;
-  }
-  const button = $('btnSubmitAdd');
+  const button = $('btnStartLogin');
   button.disabled = true;
-  button.textContent = '登录中';
+  button.textContent = '正在申请…';
+  stopLoginPolling();
+  showError('addError', '');
   try {
-    const data = await api('/api/accounts', { method: 'POST', body: { phone, code, sessionId: smsSession } });
+    const data = await api('/api/login/start', { method: 'POST' });
+    loginStateToken = data.state;
+    loginDeadline = Date.now() + 10 * 60 * 1000;
+    setLoginStatus('已打开官方登录页，请在弹出的窗口里输入手机号 + 短信验证码…', 'pending');
+    // Electron 里由主进程接管为应用内窗口；浏览器里就是一个新标签页。
+    window.open(data.authUrl, '_blank', 'width=480,height=760');
+    button.textContent = '重新打开登录页';
+    button.disabled = false;
+    pollLogin();
+  } catch (error) {
+    setLoginStatus(error.message, 'error');
+    button.disabled = false;
+    button.textContent = '打开官方登录页';
+  }
+}
+
+async function pollLogin() {
+  if (!loginStateToken) return;
+  if (Date.now() > loginDeadline) {
+    setLoginStatus('登录超时，请重新发起', 'error');
+    loginStateToken = null;
+    return;
+  }
+  try {
+    const data = await api(`/api/login/poll?state=${encodeURIComponent(loginStateToken)}`);
+    if (data.status === 'pending') {
+      loginPollTimer = setTimeout(pollLogin, 2000);
+      return;
+    }
+    loginStateToken = null;
     state.accounts = data.accounts;
     state.stats = data.stats;
     renderAll();
     closeModal('modalAdd');
-    toast('账号已添加', 'success');
+    toast(data.updated ? '账号已重新登录，令牌已更新' : '登录成功，账号已添加', 'success');
   } catch (error) {
-    showError('addError', error.message);
-  } finally {
-    button.disabled = false;
-    button.textContent = '登录并保存';
+    setLoginStatus(`登录失败：${error.message}`, 'error');
+    loginStateToken = null;
   }
-});
+}
+
+$('btnStartLogin').addEventListener('click', startOfficialLogin);
 
 /* ------------------------------- 设置 ------------------------------- */
 
@@ -521,7 +556,6 @@ $('btnSaveSettings').addEventListener('click', async () => {
       }
     });
     state.config = data.config;
-    renderMode();
     closeModal('modalSettings');
     toast('设置已保存', 'success');
   } catch (error) {

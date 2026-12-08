@@ -185,3 +185,10 @@ export function appendLog(entry) {
   fs.writeFileSync(LOG_PATH, `${JSON.stringify(logs, null, 2)}\n`, 'utf8');
   return entry;
 }
+
+/** 清空运行日志（只删记录，不动账号与令牌）。 */
+export function clearLogs() {
+  logs = [];
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(LOG_PATH, '[]\n', 'utf8');
+}

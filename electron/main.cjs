@@ -1,7 +1,21 @@
-const { app, BrowserWindow, Menu, shell, dialog } = require('electron');
+const { app, BrowserWindow, Menu, shell, dialog, session } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
+
+const OFFICIAL_LOGIN_HOSTS = ['www.codebuddy.cn', 'www.workbuddy.cn', 'codebuddy.cn', 'workbuddy.cn'];
+
+/** 只允许官方站点的登录页在应用内打开，避免被诱导到钓鱼页。 */
+function isOfficialLoginUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:'
+      && OFFICIAL_LOGIN_HOSTS.includes(parsed.hostname)
+      && parsed.pathname.startsWith('/login');
+  } catch {
+    return false;
+  }
+}
 
 // 打包后 app 目录只读：数据/配置统一放到用户数据目录（未打包时仍用项目内 data/）。
 function prepareDataDir() {
@@ -46,11 +60,12 @@ if (!app.requestSingleInstanceLock()) {
     mainWindow = new BrowserWindow({
       width: 1200,
       height: 840,
-      minWidth: 880,
-      minHeight: 620,
+      // 放宽下限：窗口宽度低于约 640px 时账号列表会自然收成一列
+      minWidth: 420,
+      minHeight: 520,
       show: false,
       title: 'WorkBuddy 账号管理器',
-      backgroundColor: '#0e1015',
+      backgroundColor: '#f6f8fc',
       icon: path.join(__dirname, '..', 'build', 'icon.png'),
       autoHideMenuBar: true,
       webPreferences: {
@@ -65,8 +80,32 @@ if (!app.requestSingleInstanceLock()) {
 
     mainWindow.once('ready-to-show', () => mainWindow.show());
 
-    // 页面里的外部链接一律交给系统浏览器，不在客户端内开新窗。
+    // 主窗口只允许停留在本地页面，防止页面被注入内容后把窗口导航到外部站点。
+    mainWindow.webContents.on('will-navigate', (event, url) => {
+      if (serverInfo && url.startsWith(serverInfo.url)) return;
+      event.preventDefault();
+      if (/^https?:/i.test(url)) shell.openExternal(url);
+    });
+
+    // 官方登录页在应用内开小窗；其余外部链接交给系统浏览器。
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+      if (isOfficialLoginUrl(url)) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: 480,
+            height: 760,
+            autoHideMenuBar: true,
+            title: '登录 WorkBuddy',
+            backgroundColor: '#ffffff',
+            webPreferences: {
+              contextIsolation: true,
+              nodeIntegration: false,
+              sandbox: true
+            }
+          }
+        };
+      }
       if (/^https?:/i.test(url)) shell.openExternal(url);
       return { action: 'deny' };
     });
@@ -77,6 +116,9 @@ if (!app.requestSingleInstanceLock()) {
   }
 
   app.whenReady().then(async () => {
+    // 本应用不需要摄像头/麦克风/通知等任何浏览器权限，一律拒绝。
+    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => callback(false));
+
     const ok = await boot();
     if (!ok) {
       app.quit();

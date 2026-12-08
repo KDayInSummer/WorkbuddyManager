@@ -17,6 +17,7 @@ const EXAMPLE_PATH = path.join(ROOT_DIR, 'config.example.json');
 const DEFAULTS = {
   mock: false,
   defaultDomain: 'www.workbuddy.cn',
+  pluginBase: 'https://www.codebuddy.cn',
   ssoBase: 'https://api.account.tencent.com',
   clientCode: 'workbuddy',
   stateToken: '',
@@ -26,6 +27,9 @@ const DEFAULTS = {
     checkinClaim: '/v2/billing/meter/daily-checkin',
     resourceSummary: '/billing/meter/get-user-resource-summary',
     refreshToken: '/v2/plugin/auth/token/refresh',
+    authState: '/v2/plugin/auth/state',
+    authToken: '/v2/plugin/auth/token',
+    loginAccount: '/v2/plugin/login/account',
     sendSmsCode: '/v1/auth/sms/code/send',
     verifySmsCode: '/v1/auth/sms/code/verify'
   },

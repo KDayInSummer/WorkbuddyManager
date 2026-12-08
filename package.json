@@ -11,7 +11,7 @@
     "web": "node src/server.js",
     "dev": "node --watch src/server.js",
     "icon": "node scripts/gen-icon.mjs",
-    "dist": "electron-builder --win nsis portable --config.win.icon=build/icon.png"
+    "dist": "electron-builder --win nsis portable --config.win.icon=build/icon.ico"
   },
   "engines": {
     "node": ">=18"
@@ -34,11 +34,12 @@
       "src/**",
       "public/**",
       "build/icon.png",
+      "build/icon.ico",
       "package.json"
     ],
     "win": {
       "target": "portable",
-      "icon": "build/icon.png"
+      "icon": "build/icon.ico"
     },
     "nsis": {
       "oneClick": false,

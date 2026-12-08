@@ -1,8 +1,5 @@
 import { loadConfig } from './config.js';
-import { getToken, getRefreshToken } from './store.js';
-
-const MOCK_CODE = '123456';
-const mockSessions = new Map();
+import { getToken, getRefreshToken, updateAccount } from './store.js';
 
 /** 只允许把令牌发往官方域名，避免账号记录被改后把 Bearer 发到陌生主机。 */
 const ALLOWED_HOSTS = ['www.workbuddy.cn', 'www.codebuddy.cn'];
@@ -142,6 +139,13 @@ async function withTokenRetry(account, run) {
     if (!refreshed) {
       throw new ApiError('登录态已失效（401），请在客户端重新登录后重新导入该账号', { status: 401 });
     }
+    // 必须把新令牌写回存储：官方 refresh token 可能轮换，
+    // 不落盘的话下次还会用旧的 refresh token，最终导致整条链失效。
+    updateAccount(account.id, {
+      token: refreshed.token,
+      refreshToken: refreshed.refreshToken,
+      expiresAt: refreshed.expiresAt
+    });
     return run(refreshed.token, refreshed);
   }
 }
@@ -271,85 +275,115 @@ export async function claimCheckin(account) {
   });
 }
 
-/* ------------------------------ 短信验证码登录 ------------------------------ */
+/* ----------------------- 官方授权登录（手机号 + 验证码） ----------------------- */
 
-function assertPhone(phone) {
-  if (!/^1[3-9]\d{9}$/.test(String(phone ?? ''))) {
-    throw new ApiError('请输入正确的 11 位手机号', { status: 400 });
-  }
+// 官方登录用的插件接口在正式站点上（不是账号中心 api.account.tencent.com）。
+const LOGIN_PENDING_CODE = 11217;
+const OFFICIAL_HOSTS = ['www.codebuddy.cn', 'www.workbuddy.cn', 'codebuddy.cn', 'workbuddy.cn'];
+
+function pluginUrl(pathname, query = '') {
+  const c = cfg();
+  const base = c.pluginBase || 'https://www.codebuddy.cn';
+  return `${joinUrl(base, pathname)}${query}`;
 }
 
-export async function sendSmsCode(phone) {
-  assertPhone(phone);
-  if (isMock()) {
-    mockSessions.set(phone, { code: MOCK_CODE, sentAt: Date.now() });
-    return { sessionId: `mock-${phone}`, mockCode: MOCK_CODE, message: '演示模式：验证码固定为 123456' };
+/** 官方返回的登录地址必须过白名单，避免被篡改后把用户导向钓鱼页。 */
+function assertOfficialUrl(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new ApiError('登录地址格式异常');
   }
+  if (parsed.protocol !== 'https:' || !OFFICIAL_HOSTS.includes(parsed.hostname)) {
+    throw new ApiError(`官方返回的登录地址不在白名单内，已拒绝打开：${url}`);
+  }
+  return parsed.toString();
+}
+
+/**
+ * 第一步：向官方申请一次登录会话。
+ * 返回的 authUrl 就是官方登录页，用户在页面里输入手机号 + 短信验证码完成登录。
+ */
+export async function requestLoginState() {
   const c = cfg();
-  const res = await fetch(joinUrl(c.ssoBase, c.endpoints.sendSmsCode), {
+  const url = pluginUrl(c.endpoints.authState, `?platform=${encodeURIComponent(c.clientCode || 'workbuddy')}`);
+  const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({
-      client_code: c.clientCode || 'workbuddy',
-      mobile: `+86 ${phone}`,
-      ...(c.stateToken ? { state_token: c.stateToken } : {})
-    }),
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: '{}',
     signal: AbortSignal.timeout(c.requestTimeoutMs ?? 15000)
   }).catch((error) => {
-    throw new ApiError(`请求失败：${error.message}`);
+    throw new ApiError(`申请登录会话失败：${error.message}`);
   });
-  const data = await res.json().catch(() => null);
-  if (!res.ok || data?.errCode) {
-    throw new ApiError(data?.errMessage || `验证码发送失败（${res.status}）`, { status: res.status, body: data });
+  const payload = await res.json().catch(() => null);
+  if (!res.ok || payload?.code !== 0) {
+    throw new ApiError(payload?.msg || `申请登录会话失败（${res.status}）`, { status: res.status, body: payload });
   }
-  if (Array.isArray(data?.captcha) && data.captcha.length) {
-    throw new ApiError('该手机号需要人机验证，只能在官方登录页完成，请改用「从客户端导入」', { body: data });
-  }
-  return { sessionId: data?.state_token ?? null, message: '验证码已发送' };
+  const state = payload.data?.state;
+  const authUrl = payload.data?.authUrl || payload.data?.auth_url;
+  if (!state || !authUrl) throw new ApiError('登录接口没有返回 state / authUrl');
+  return { state: String(state), authUrl: assertOfficialUrl(authUrl) };
 }
 
-export async function loginWithSmsCode({ phone, code, sessionId }) {
-  assertPhone(phone);
-  if (!/^\d{4,8}$/.test(String(code ?? ''))) throw new ApiError('请输入正确的验证码', { status: 400 });
+/**
+ * 第二步：轮询登录结果。
+ * code 11217 表示「登录中」，code 0 且带 accessToken 表示完成。
+ */
+export async function pollLoginToken(state) {
+  const c = cfg();
+  const res = await fetch(pluginUrl(c.endpoints.authToken, `?state=${encodeURIComponent(state)}`), {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(c.requestTimeoutMs ?? 15000)
+  }).catch((error) => {
+    throw new ApiError(`查询登录结果失败：${error.message}`);
+  });
+  const payload = await res.json().catch(() => null);
+  const code = payload?.code;
 
-  if (isMock()) {
-    const session = mockSessions.get(phone);
-    if (!session || session.code !== String(code)) {
-      throw new ApiError('验证码不正确（演示模式固定为 123456）', { status: 400 });
-    }
-    mockSessions.delete(phone);
+  if (code === LOGIN_PENDING_CODE) return { status: 'pending' };
+  if (!res.ok || code !== 0) {
+    throw new ApiError(payload?.msg || `登录接口返回 code=${code ?? res.status}`, { status: res.status, body: payload });
+  }
+
+  const data = payload.data ?? {};
+  const token = data.accessToken || data.access_token;
+  if (!token) return { status: 'pending' };
+
+  return {
+    status: 'ok',
+    token: String(token),
+    refreshToken: String(data.refreshToken || data.refresh_token || ''),
+    domain: String(data.domain || ''),
+    expiresAt: Number(data.expiresAt) || (Number(data.expiresIn) ? Date.now() + Number(data.expiresIn) * 1000 : null)
+  };
+}
+
+/** 第三步：拿账号资料（失败不影响登录，token 才是必需的）。 */
+export async function fetchLoginProfile(state, token, domain) {
+  const c = cfg();
+  try {
+    const res = await fetch(pluginUrl(c.endpoints.loginAccount, `?state=${encodeURIComponent(state)}`), {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`,
+        ...(domain ? { 'X-Domain': domain } : {})
+      },
+      signal: AbortSignal.timeout(c.requestTimeoutMs ?? 15000)
+    });
+    const payload = await res.json().catch(() => null);
+    if (payload?.code !== 0) return {};
+    const data = payload.data ?? {};
     return {
-      token: `mock-token-${phone}-${Date.now()}`,
-      refreshToken: '',
-      expiresAt: null,
-      phone,
-      nickname: `Buddy-${phone.slice(-4)}`,
-      points: 300 + Math.floor(Math.random() * 2600)
+      uid: String(data.uid || data.id || ''),
+      nickname: String(data.nickname || data.nickName || ''),
+      phone: String(data.phoneNumber || data.phone || '')
     };
+  } catch {
+    return {};
   }
-
-  const c = cfg();
-  const res = await fetch(joinUrl(c.ssoBase, c.endpoints.verifySmsCode), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({
-      client_code: c.clientCode || 'workbuddy',
-      code,
-      ...(sessionId || c.stateToken ? { state_token: sessionId || c.stateToken } : {})
-    }),
-    signal: AbortSignal.timeout(c.requestTimeoutMs ?? 15000)
-  }).catch((error) => {
-    throw new ApiError(`请求失败：${error.message}`);
-  });
-  const data = await res.json().catch(() => null);
-  if (!res.ok || data?.errCode) {
-    throw new ApiError(data?.errMessage || `验证码校验失败（${res.status}）`, { status: res.status, body: data });
-  }
-  throw new ApiError(
-    '验证码已通过，但该接口只返回 state_token，还需要走官方 OAuth 换票才能拿到访问令牌。'
-    + '请改用「从客户端导入」：先在 WorkBuddy 客户端登录该账号，再回到这里导入。',
-    { body: data }
-  );
 }
 
 export function isSameLocalDay(isoString) {
@@ -361,5 +395,3 @@ export function isSameLocalDay(isoString) {
     && date.getMonth() === now.getMonth()
     && date.getDate() === now.getDate();
 }
-
-export { MOCK_CODE };
